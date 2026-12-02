@@ -1,508 +1,363 @@
-import os
-# os.environ["HF_ENDPOINT"] = "https://hf-mirror.com"
+"""Score variants by averaging forward and right-RC regional likelihood ratios.
+
+Run from the repository root; see docs/variant_effect_prediction.md for geometry,
+input formats, precision and output definitions.
+"""
 
 import argparse
-import multiprocessing as mp
-import time
-from typing import Dict, List, Tuple
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal, InvalidOperation
 import hashlib
+import json
+from pathlib import Path
+import platform
+import threading
 
-import numpy as np
 import pandas as pd
-import torch
-import torch.nn.functional as F
-from sklearn.metrics import roc_auc_score, precision_recall_curve, auc
-from tqdm import tqdm
-from transformers import (
-    AutoTokenizer,
-    AutoModelForCausalLM,
-    PreTrainedTokenizer,
+from tqdm.auto import tqdm
+
+if __package__:
+    from .vep_protocol import DNA, InputError, READOUT_BP, build_window, encode_window, score_batch
+else:
+    from vep_protocol import DNA, InputError, READOUT_BP, build_window, encode_window, score_batch
+
+RESULT_COLUMNS = (
+    "score_forward", "score_reverse", "score", "status_forward", "status_reverse",
+    "status", "missing_reason_forward", "missing_reason_reverse", "context_bp_forward", "context_bp_reverse",
 )
+MISSING_WINDOW_ERRORS = {
+    "incomplete_reference_window", "ambiguous_readout", "invalid_reference_alphabet",
+}
 
-def parse_arguments() -> argparse.Namespace:
-    """
-    Parse command line arguments for variant effect prediction.
 
-    Returns:
-        Parsed arguments namespace
-    """
-    parser = argparse.ArgumentParser(
-        description="Downstream Task: Variant Effect Prediction"
-    )
-    parser.add_argument(
-        "--hg38_path",
-        type=str,
-        default="hf://datasets/GenerTeam/variant-effect-prediction/hg38.parquet",
-        help="Download from https://huggingface.co/datasets/GenerTeam/variant-effect-prediction",
-    )
-    parser.add_argument(
-        "--clinvar_path",
-        type=str,
-        default="hf://datasets/GenerTeam/variant-effect-prediction/ClinVar_VEP_results.parquet",
-        help="Download from https://huggingface.co/datasets/GenerTeam/variant-effect-prediction",
-    )
-    parser.add_argument(
-        "--model_path",
-        type=str,
-        default="GenerTeam/GENERator-v2-eukaryote-1.2b-base",
-        help="Download from https://huggingface.co/GenerTeam/GENERator-eukaryote-1.2b-base",
-    )
-    parser.add_argument(
-        "--batch_size", 
-        type=int, 
-        default=4, 
-        help="Batch size for model inference"
-    )
-    parser.add_argument(
-        "--num_processes",
-        type=int,
-        default=32,
-        help="Number of processes for parallel computation",
-    )
-    parser.add_argument(
-        "--output_dir",
-        type=str,
-        default="./vep_results",
-        help="Path to save the output predictions",
-    )
-    parser.add_argument(
-        "--context_length",
-        type=int,
-        default=8192,
-        help="Context length in base pairs (bp) for sequence extraction",
-    )
-    parser.add_argument(
-        "--bf16",
-        action="store_true",
-        help="Use bf16 for faster inference, otherwise use fp32",
-    )
-    return parser.parse_args()
+def parse_arguments(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", required=True, help="Variants in CSV, CSV.gz or parquet format")
+    parser.add_argument("--fasta", required=True, help="Reference FASTA (creates its index if needed)")
+    parser.add_argument("--assembly", default="GRCh38", help="Declared assembly of the supplied reference")
+    parser.add_argument("--model", default="GenerTeam/GENERator-eukaryote-1.2b-base")
+    parser.add_argument("--prompt-bp", type=int, default=49152,
+                        help="Maximum prompt DNA bases, excluding readout/BOS; automatically shortened as needed (default: 49152)")
+    parser.add_argument("--readout-bp", type=int, default=READOUT_BP,
+                        help="Scored region in bp; rounded up to complete 6-mers (default: 48)")
+    parser.add_argument("--batch-size", type=int, default=4, help="Allele sequences per inference batch per device")
+    parser.add_argument("--device", default="auto", help="auto: all available CUDA GPUs, otherwise CPU; or cpu/cuda:N")
+    parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
+    parser.add_argument("--output-dir", default="./vep_results", help="New directory for CSV predictions and JSON metadata/metrics")
+    parser.add_argument("--prepare-only", action="store_true", help="Validate variants and windows without loading a model")
+    parser.add_argument("--limit", type=int, help="Explicit smoke test: process only the first N input rows")
+    args = parser.parse_args(argv)
+    if args.prompt_bp < 0 or args.readout_bp < 1:
+        parser.error("--prompt-bp must be nonnegative and --readout-bp must be positive")
+    if args.batch_size < 1 or (args.limit is not None and args.limit < 1):
+        parser.error("--batch-size and --limit must be positive")
+    args.readout_bp_requested = args.readout_bp
+    args.readout_bp = ((args.readout_bp + 5) // 6) * 6
+    if args.readout_bp != args.readout_bp_requested:
+        print(f"Using a {args.readout_bp}-bp readout to cover {args.readout_bp_requested} requested bases with complete 6-mers.", flush=True)
+    args.assembly = normalize_assembly(args.assembly)
+    return args
 
-def load_and_prepare_data(
-    hg38_path: str, clinvar_path: str, context_length: int
-) -> pd.DataFrame:
-    """
-    Load genomic data and prepare sequences for variant effect prediction.
 
-    Args:
-        hg38_path: Path to the hg38 reference genome parquet file
-        clinvar_path: Path to the ClinVar variants parquet file
-        context_length: Context length in base pairs (bp) for sequence extraction
+def normalize_assembly(value):
+    value = str(value).strip()
+    return {"hg38": "GRCh38", "grch38": "GRCh38", "hg19": "GRCh37", "grch37": "GRCh37"}.get(value.lower(), value)
 
-    Returns:
-        DataFrame with variants and their context sequences
-    """
-    print("🧬 Loading genomic data...")
-    start_time = time.time()
-    seq_df = pd.read_parquet(hg38_path)
-    clinvar_df = pd.read_parquet(clinvar_path)
 
-    print(f"📊 Loaded {len(clinvar_df)} ClinVar variants")
-    print(f"⚡ Data loading completed in {time.time() - start_time:.2f} seconds")
+def _position(value):
+    try:
+        number = Decimal(str(value))
+        if not number.is_finite() or number < 1 or number != number.to_integral_value():
+            raise ValueError
+        return int(number)
+    except (ValueError, InvalidOperation) as exc:
+        raise ValueError(f"Variant position must be a positive one-based integer: {value!r}") from exc
 
-    print("🧪 Extracting sequences for each variant...")
-    sequence_start_time = time.time()
-    sequences = []
-    for i in tqdm(range(len(clinvar_df)), desc="Sequence Extraction"):
-        chrom_id = clinvar_df["chrom"][i]
-        location = clinvar_df["pos"][i] - 1
 
-        # Extract sequence - context_length bp upstream of the variant position
-        sequence = seq_df.loc[seq_df["ID"] == "chr" + chrom_id]["Sequence"].values[0][
-            max(0, location - context_length) : location
-        ]
+def load_rows(path, assembly, limit=None):
+    frame = (pd.read_parquet(path) if str(path).endswith(".parquet") else
+             pd.read_csv(path, dtype=str, keep_default_na=False))
+    required = {"chrom", "ref", "alt"}
+    if not required.issubset(frame.columns) or not {"position", "pos"}.intersection(frame.columns):
+        raise ValueError("Input requires chrom, position (or pos), ref and alt columns")
+    total = len(frame)
+    if total == 0:
+        raise ValueError("Input contains no variants")
+    if limit is not None:
+        frame = frame.iloc[:limit].copy()
+    # Keep pre-existing predictions as explicitly named input metadata.
+    renamed = {}
+    for column in RESULT_COLUMNS:
+        if column in frame.columns:
+            name = "input_" + column
+            while name in frame.columns or name in renamed.values():
+                name = "input_" + name
+            renamed[column] = name
+    frame = frame.rename(columns=renamed).astype(object)
+    frame = frame.where(pd.notna(frame), "")
+    rows = frame.to_dict("records")
+    for row in rows:
+        position = _position(row.get("position", row.get("pos")))
+        if "pos" in row and _position(row["pos"]) != position:
+            raise ValueError("position and pos disagree")
+        row["position"] = position
+        row["chrom"] = str(row["chrom"]).strip()
+        row["ref"], row["alt"] = str(row["ref"]).upper(), str(row["alt"]).upper()
+        if (not row["ref"] or not row["alt"] or row["ref"] == row["alt"]
+                or set(row["ref"] + row["alt"]) - DNA):
+            raise ValueError("REF/ALT must be distinct, nonempty ACGT strings; split multiallelic records first")
+        if "assembly" in row and row["assembly"] and normalize_assembly(row["assembly"]) != assembly:
+            raise ValueError(f"Input assembly {row['assembly']!r} differs from declared reference {assembly!r}")
+        row["assembly"] = assembly
+        if "variant_id" not in row:
+            row["variant_id"] = f"{assembly}:{row['chrom']}:{position}:{row['ref']}:{row['alt']}"
+        row["variant_id"] = str(row["variant_id"])
+    ids = [r["variant_id"] for r in rows]
+    if any(not value.strip() for value in ids) or len(ids) != len(set(ids)):
+        raise ValueError("variant_id must be nonempty and unique; supply distinct IDs for intentional replicate rows")
+    return rows, total, renamed
 
-        # Remove leading 'N' characters if present
-        sequence = sequence.lstrip("N")
 
-        # Ensure sequence length is divisible by 6 for 6-mer tokenizer
-        truncate_length = len(sequence) % 6
-        if truncate_length > 0:
-            sequence = sequence[truncate_length:]
+class Reference:
+    """Load one shared reference; only unambiguous chr-prefix aliases are accepted."""
 
-        sequences.append(sequence)
+    def __init__(self, args):
+        self.handle = None
+        self.lock = threading.Lock()
+        self.aliases = {}
+        import pysam
+        path = Path(args.fasta)
+        if not path.is_file():
+            raise ValueError(f"Reference FASTA does not exist: {path}")
+        if not Path(str(path) + ".fai").is_file():
+            print(f"Indexing reference FASTA: {path}", flush=True)
+            pysam.faidx(str(path))
+        self.handle = pysam.FastaFile(str(path))
+        self.lengths = dict(zip(self.handle.references, self.handle.lengths))
 
-    clinvar_df["sequence"] = sequences
-    
-    # Generate unique hash indices for each sequence
-    print("Generating hash indices for sequences...")
-    clinvar_df['hash_index'] = clinvar_df.apply(
-        lambda row: hashlib.md5(f"{row['sequence']}_{row.name}".encode()).hexdigest()[:16], 
-        axis=1
-    )
-    
-    print(
-        f"✅ Sequence extraction completed in {time.time() - sequence_start_time:.2f} seconds"
-    )
-    print(f"📏 Average sequence length: {np.mean([len(s) for s in sequences]):.1f} bp")
+    def resolve(self, chrom):
+        if chrom in self.lengths:
+            return chrom
+        alias = chrom[3:] if chrom.startswith("chr") else "chr" + chrom
+        if alias not in self.lengths:
+            raise ValueError(f"Contig {chrom!r} is absent from the reference")
+        self.aliases[chrom] = alias
+        return alias
 
-    return clinvar_df
+    def fetch(self, chrom, start, end):
+        chrom = self.resolve(chrom)
+        start, end = max(0, start), min(end, self.lengths[chrom])
+        if start >= end:
+            return ""
+        with self.lock:
+            return self.handle.fetch(chrom, start, end)
 
-def compute_logits_shard(args):
-    """Compute logits shard on a single GPU"""
-    shard_id, sequences_data, model_path, dtype, batch_size = args
-    
-    # Set current GPU
-    torch.cuda.set_device(shard_id)
-    device = f"cuda:{shard_id}"
-    
-    print(f"Shard {shard_id}: Loading model on GPU {shard_id}...")
-    
-    # Load model and tokenizer
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-    tokenizer.padding_side = 'left'  # Use left padding for easier logit extraction
-    model = AutoModelForCausalLM.from_pretrained(
-        model_path,
-        trust_remote_code=True,
-        dtype=getattr(torch, dtype)
-    ).to(device)
-    
-    model.eval()
-    
-    # Extract sequence data
-    sequences_shard = [item['sequence'] for item in sequences_data]
-    indices_shard = [item['hash_index'] for item in sequences_data]
-    total_sequences = len(sequences_shard)
-    
-    logits_shard = []
-    
-    with tqdm(total=total_sequences, desc=f"Shard {shard_id}", unit="seq") as pbar:
-        for i in range(0, total_sequences, batch_size):
-            batch_sequences = sequences_shard[i:i + batch_size]
-            batch_sequences = ['<s>' + seq for seq in batch_sequences]
-            batch_indices = indices_shard[i:i + batch_size]
+    def close(self):
+        if self.handle is not None:
+            self.handle.close()
 
-            # Tokenize sequences
-            inputs = tokenizer(
-                batch_sequences,
-                add_special_tokens=False,
-                return_tensors="pt",
-                padding=True
-            )
-            inputs = {k: v.to(device) for k, v in inputs.items()}
 
-            # Get model predictions
-            with torch.no_grad():
-                outputs = model(**inputs)
+def validate_references(rows, reference):
+    for row in rows:
+        p = row["position"] - 1
+        observed = reference.fetch(row["chrom"], p, p + len(row["ref"])).upper()
+        if observed != row["ref"]:
+            raise ValueError(f"Variant {row['variant_id']}: reference_mismatch: complete REF does not match the declared reference")
 
-            # Get logits for the last token in each sequence
-            # With left padding, all sequences' last tokens are aligned at position -1
-            for j in range(len(batch_sequences)):
-                last_token_logits = outputs.logits[j, -1, :]
 
-                # Apply softmax to get probabilities
-                probs = F.softmax(last_token_logits, dim=0).cpu().float().numpy().tolist()
-                logits_shard.append({
-                    "hash_index": batch_indices[j],
-                    "logits": probs
-                })
+def resolve_devices(name):
+    import torch
+    if name == "auto":
+        return [f"cuda:{i}" for i in range(torch.cuda.device_count())] or ["cpu"]
+    device = torch.device(name)
+    if device.type not in ("cuda", "cpu"):
+        raise ValueError("Supported devices are cpu or cuda:N")
+    if device.type == "cuda":
+        index = device.index if device.index is not None else 0
+        if index >= torch.cuda.device_count():
+            raise ValueError(f"CUDA device {index} is unavailable")
+        return [f"cuda:{index}"]
+    return ["cpu"]
 
-            pbar.update(len(batch_sequences))
-    
-    # Clean up GPU memory
-    del model
-    torch.cuda.empty_cache()
-    
-    return logits_shard
 
-def compute_logits_parallel(
-    clinvar_df: pd.DataFrame,
-    model_path: str,
-    dtype: str,
-    batch_size: int = 32
-) -> List[List[float]]:
-    """
-    Compute logits using multi-GPU parallel processing
-    
-    Args:
-        clinvar_df: DataFrame with variant information
-        model_path: Path to the model
-        dtype: Data type (bfloat16 or float32)
-        batch_size: Batch size per GPU
+class Backend:
+    def __init__(self, args, device):
+        import torch
+        import transformers
+        from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+        self.device = device
+        if device.startswith("cuda") and args.dtype == "bfloat16":
+            with torch.cuda.device(device):
+                if not torch.cuda.is_bf16_supported():
+                    raise ValueError(f"{device} does not support BF16; explicitly select another --dtype")
+        config = AutoConfig.from_pretrained(args.model)
+        if config.model_type != "llama":
+            raise ValueError("This scorer supports GENERator Llama checkpoints with 6-mer tokenization")
+        self.token_cap = getattr(config, "max_position_embeddings", None)
+        if not isinstance(self.token_cap, int) or self.token_cap < args.readout_bp // 6 + 1:
+            raise ValueError("The requested readout and BOS exceed the checkpoint's token capacity; use a shorter --readout-bp")
+        self.tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
+        self.pad_id = self.tokenizer.pad_token_id
+        if self.pad_id is None:
+            self.pad_id = self.tokenizer.bos_token_id
+        # SDPA avoids the quadratic attention matrix of eager attention at 8192 tokens.
+        self.model = AutoModelForCausalLM.from_pretrained(
+            args.model, config=config, torch_dtype=getattr(torch, args.dtype),
+            attn_implementation="sdpa").to(device).eval()
+        self.metadata = {
+            "device": device, "requested_dtype": args.dtype,
+            "parameter_dtypes": sorted({str(p.dtype) for p in self.model.parameters() if p.is_floating_point()}),
+            "token_cap": self.token_cap, "checkpoint_commit": getattr(config, "_commit_hash", None),
+            "torch": torch.__version__, "transformers": transformers.__version__, "attention": "sdpa",
+        }
 
-    Returns:
-        List of softmax probabilities for next token prediction
-    """
-    print("🧠 Computing logits using parallel GPU processing...")
-    start_time = time.time()
-    
-    # Get number of GPUs
-    num_gpus = torch.cuda.device_count()
-    print(f"Using {num_gpus} GPUs for parallel computation")
-    
-    # Prepare data
-    sequences_data = clinvar_df[['sequence', 'hash_index']].to_dict('records')
-    total_sequences = len(sequences_data)
-    
-    # Split data into multiple shards
-    shard_size = (total_sequences + num_gpus - 1) // num_gpus
-    shards = []
-    
-    for i in range(num_gpus):
-        start_idx = i * shard_size
-        end_idx = min((i + 1) * shard_size, total_sequences)
-        if start_idx < total_sequences:
-            shards.append({
-                'shard_id': i,
-                'sequences_data': sequences_data[start_idx:end_idx],
-                'start_idx': start_idx,
-                'end_idx': end_idx
-            })
-    
-    print(f"Data divided into {len(shards)} shards")
-    
-    # Prepare arguments
-    args_list = []
-    for shard in shards:
-        args_list.append((
-            shard['shard_id'],
-            shard['sequences_data'],
-            model_path,
-            dtype,
-            batch_size
-        ))
-    
-    # Use multiprocessing to process each shard in parallel
-    all_logits_dict = {}
-    
-    # Use spawn context to avoid CUDA multiprocessing issues
-    ctx = mp.get_context('spawn')
-    with ctx.Pool(processes=num_gpus) as pool:
-        results = list(tqdm(
-            pool.imap(compute_logits_shard, args_list),
-            total=len(args_list),
-            desc="Processing Shards"
-        ))
-    
-    # Merge results into dictionary
-    for shard_result in results:
-        for item in shard_result:
-            all_logits_dict[item['hash_index']] = item['logits']
-    
-    # Reconstruct logits list in original DataFrame order
-    all_logits = [all_logits_dict[hash_index] for hash_index in clinvar_df['hash_index']]
-    
-    # Verify all logits have been collected
-    missing_count = len([x for x in all_logits if x is None])
-    if missing_count > 0:
-        print(f"Warning: {missing_count} sequences missing logits")
-        # Get vocabulary size and fill missing values
-        tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-        vocab_size = len(tokenizer)
-        for i in range(len(all_logits)):
-            if all_logits[i] is None:
-                all_logits[i] = [0.0] * vocab_size
-    
-    print(f"✅ Parallel logit computation completed in {time.time() - start_time:.2f} seconds")
-    return all_logits
 
-def get_char_indices(vocab: Dict[str, int]) -> Dict[str, List[int]]:
-    """
-    Create a mapping from characters to their token indices.
+def score_rows(rows, reference, args, backend):
+    results = [{**row, **{k: None for k in RESULT_COLUMNS}} for row in rows]
+    pending, keys = [], []
+    likelihoods = {}
 
-    Args:
-        vocab: The tokenizer vocabulary
+    def flush():
+        if not pending:
+            return
+        values = score_batch(backend.model, pending, backend.device, backend.pad_id)
+        for key, value in zip(keys, values):
+            likelihoods[key] = value
+        pending.clear()
+        keys.clear()
 
-    Returns:
-        Dictionary mapping first characters to their token indices
-    """
-    tokens = list(vocab.keys())
-    token_ids = list(vocab.values())
+    for index, row in enumerate(tqdm(rows, desc=backend.device if backend else "Preparing", unit="variant")):
+        for orientation in ("forward", "reverse"):
+            result = results[index]
+            try:
+                window = build_window(reference.fetch, row["chrom"], row["position"], row["ref"], row["alt"],
+                                      args.prompt_bp, orientation, readout_bp=args.readout_bp)
+                result["context_bp_" + orientation] = len(window.prompt)
+                if backend is None:
+                    result["status_" + orientation] = "prepared_only"
+                    continue
+                prepared = encode_window(window, backend.tokenizer, backend.token_cap)
+                result["context_bp_" + orientation] = prepared[0]["prompt_bp_used"]
+            except InputError as exc:
+                if exc.code not in MISSING_WINDOW_ERRORS:
+                    raise ValueError(f"Variant {row['variant_id']}: {exc.code}: {exc}") from exc
+                result["status_" + orientation] = "missing"
+                result["missing_reason_" + orientation] = exc.code
+                continue
+            result["status_" + orientation] = "scored"
+            for allele, item in zip(("ref", "alt"), prepared):
+                pending.append(item)
+                keys.append((index, orientation, allele))
+                if len(pending) == args.batch_size:
+                    flush()
+    flush()
+    for index, result in enumerate(results):
+        for orientation in ("forward", "reverse"):
+            if result["status_" + orientation] == "scored":
+                result["score_" + orientation] = (likelihoods[index, orientation, "ref"] -
+                                                 likelihoods[index, orientation, "alt"])
+        forward, reverse = result["score_forward"], result["score_reverse"]
+        if forward is not None and reverse is not None:
+            result["score"] = (forward + reverse) / 2
+            result["status"] = "scored"
+        elif all(result["status_" + d] == "prepared_only" for d in ("forward", "reverse")):
+            result["status"] = "prepared_only"
+        else:
+            result["status"] = "missing"
+    return results
 
-    sorted_pairs = sorted(zip(token_ids, tokens))
-    sorted_tokens = [token for _, token in sorted_pairs]
 
-    char_indices = {}
-    for i, token in enumerate(sorted_tokens):
-        if isinstance(token, str) and len(token) > 0:
-            first_char = token[0]
-            if first_char not in char_indices:
-                char_indices[first_char] = []
-            char_indices[first_char].append(i)
+def evaluate_predictions(results):
+    from sklearn.metrics import average_precision_score, roc_auc_score
+    pairs = []
+    for row in results:
+        label = row.get("label", "")
+        if label == "" or label is None:
+            continue
+        try:
+            label = float(label)
+        except (ValueError, TypeError) as exc:
+            raise ValueError("Labels must be binary: 1 pathogenic, 0 benign; omit label for unlabeled scoring") from exc
+        if label not in (0, 1):
+            raise ValueError("Labels must be 0 or 1; omit label for unlabeled scoring")
+        if row["score"] is not None:
+            pairs.append((int(label), row["score"]))
+    metrics = {"n_total": len(results), "n_scored": sum(r["score"] is not None for r in results),
+               "n_evaluated": len(pairs), "n_omitted": len(results) - len(pairs),
+               "AUROC": None, "AUPRC": None, "AUPRC_definition": "average_precision_score",
+               "aggregation": "pooled across scored variants with binary labels"}
+    if len({label for label, _ in pairs}) == 2:
+        labels, scores = zip(*pairs)
+        metrics.update(AUROC=float(roc_auc_score(labels, scores)),
+                       AUPRC=float(average_precision_score(labels, scores)))
+    else:
+        metrics["reason"] = "No scored binary labels, or only one class is present"
+    return metrics
 
-    return char_indices
 
-def compute_prob(
-    args: Tuple[str, str, List[float], Dict[str, List[int]]]
-) -> Tuple[float, float]:
-    """
-    Compute probabilities for reference and alternate alleles.
+def local_sha256(path):
+    if not path or not Path(path).is_file():
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest()
 
-    Args:
-        args: Tuple containing (ref, alt, logits, char_indices)
 
-    Returns:
-        Tuple of (reference probability, alternate probability)
-    """
-    ref, alt, logits, char_indices = args
-    p_ref = sum(logits[i] for i in char_indices.get(ref, []) if i < len(logits))
-    p_alt = sum(logits[i] for i in char_indices.get(alt, []) if i < len(logits))
-    return p_ref, p_alt
+def main(argv=None):
+    args = parse_arguments(argv)
+    output = Path(args.output_dir)
+    if output.exists() and (not output.is_dir() or any(output.iterdir())):
+        raise ValueError(f"Output destination is not empty: {output}; choose an empty or new directory")
+    rows, total_rows, renamed = load_rows(args.input, args.assembly, args.limit)
+    # Validate labels before any expensive model work.
+    evaluate_predictions([{**r, "score": None} for r in rows])
+    reference = Reference(args)
+    try:
+        validate_references(rows, reference)
+        devices = [] if args.prepare_only else resolve_devices(args.device)[:len(rows)]
+        backends = [Backend(args, device) for device in devices]
+        print(f"Validated {len(rows)} variants; {'preparing windows only' if args.prepare_only else 'scoring on ' + ', '.join(devices)}", flush=True)
+        if len(backends) > 1:
+            with ThreadPoolExecutor(max_workers=len(backends)) as pool:
+                shards = list(pool.map(lambda pair: score_rows(rows[pair[0]::len(backends)], reference, args, pair[1]),
+                                       enumerate(backends)))
+            by_id = {row["variant_id"]: row for shard in shards for row in shard}
+            results = [by_id[row["variant_id"]] for row in rows]
+        else:
+            results = score_rows(rows, reference, args, backends[0] if backends else None)
+        metrics = evaluate_predictions(results)
+        metadata = {
+            "protocol": "GENERator bilateral regional readout", "format_version": 1,
+            "model": args.model, "assembly": args.assembly,
+            "input": args.input, "input_sha256": local_sha256(args.input),
+            "reference": args.fasta, "contig_aliases": reference.aliases,
+            "fasta_index_sha256": local_sha256(args.fasta + ".fai"),
+            "rows_in_input": total_rows, "rows_processed": len(rows), "row_order": "input order",
+            "renamed_input_columns": renamed, "prompt_bp": args.prompt_bp,
+            "context_policy": "clip at contig boundaries, strip leading Ns after orientation, trim distal bases to whole 6-mers and token capacity",
+            "prompt_tokens_canonical": args.prompt_bp // 6,
+            "readout_bp_requested": args.readout_bp_requested,
+            "readout_bp": args.readout_bp, "readout_tokens": args.readout_bp // 6, "BOS_tokens": 1, "predictor_shift": 1,
+            "score_definition": "mean(forward REF-ALT, right-RC REF-ALT), summed readout log likelihoods",
+            "missing_policy": "empty final score if either direction is missing; no imputation",
+            "reference_validation": "full REF equality for every processed row",
+            "batch_size_allele_sequences_per_device": args.batch_size,
+            "prepare_only": args.prepare_only, "statuses": dict(Counter(r["status"] for r in results)),
+            "runtime": [b.metadata for b in backends], "python": platform.python_version(),
+        }
+        output.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(results).to_csv(output / "predictions.csv", index=False, mode="x")
+        metadata["predictions_sha256"] = local_sha256(output / "predictions.csv")
+        for filename, contents in (("metadata.json", metadata), ("metrics.json", metrics)):
+            with (output / filename).open("x") as stream:
+                stream.write(json.dumps(contents, indent=2, allow_nan=False) + "\n")
+        print(json.dumps({"output": str(output), "statuses": metadata["statuses"], "metrics": metrics}, indent=2))
+    finally:
+        reference.close()
 
-def parallel_compute_probabilities(
-    clinvar_df: pd.DataFrame,
-    logits: List[List[float]],
-    tokenizer: PreTrainedTokenizer,
-    num_processes: int = 16,
-) -> Tuple[List[float], List[float]]:
-    """
-    Compute reference and alternate probabilities.
-
-    Args:
-        clinvar_df: DataFrame with variant information
-        logits: List of logits for each variant
-        tokenizer: Tokenizer with vocabulary
-        num_processes: Number of parallel processes
-
-    Returns:
-        Lists of reference and alternate probabilities
-    """
-    print(f"🧮 Computing variant probabilities with {num_processes} processes...")
-    start_time = time.time()
-
-    # Get vocabulary directly from tokenizer
-    vocab = tokenizer.get_vocab()
-    char_indices = get_char_indices(vocab)
-
-    # Prepare arguments for parallel processing
-    args_list = [
-        (clinvar_df["ref"][i], clinvar_df["alt"][i], logits[i], char_indices)
-        for i in range(len(clinvar_df))
-    ]
-
-    # Run parallel computation with larger chunksize for better efficiency
-    chunksize = max(1, len(args_list) // (num_processes * 4))
-    with mp.Pool(processes=num_processes) as pool:
-        results = list(
-            tqdm(
-                pool.imap(compute_prob, args_list, chunksize=chunksize),
-                total=len(args_list),
-                desc="Computing Probabilities",
-            )
-        )
-
-    # Unpack results
-    p_ref, p_alt = zip(*results)
-    print(
-        f"✅ Probability computation completed in {time.time() - start_time:.2f} seconds"
-    )
-    return list(p_ref), list(p_alt)
-
-def evaluate_predictions(labels: np.ndarray, scores: np.ndarray) -> Dict[str, float]:
-    """
-    Evaluate variant effect predictions using AUROC and AUPRC.
-
-    Args:
-        labels: True variant labels (pathogenic/benign)
-        scores: Predicted variant scores
-
-    Returns:
-        Dictionary with evaluation metrics
-    """
-    print("📊 Evaluating model predictions...")
-    start_time = time.time()
-
-    # Calculate AUROC
-    auroc = roc_auc_score(labels, scores)
-
-    # Calculate AUPRC
-    precision, recall, _ = precision_recall_curve(labels, scores)
-    auprc = auc(recall, precision)
-
-    print(f"⏱️ Evaluation completed in {time.time() - start_time:.2f} seconds")
-    return {"AUROC": auroc, "AUPRC": auprc}
-
-def save_results(df: pd.DataFrame, path: str) -> None:
-    """
-    Save results to a parquet file.
-
-    Args:
-        df: DataFrame with results
-        path: Path to save the output file
-    """
-    print(f"💾 Saving predictions to {path}")
-    start_time = time.time()
-
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    df.to_parquet(path)
-
-    print(f"✅ Results saved in {time.time() - start_time:.2f} seconds")
-    print(f"📊 Saved {len(df)} variant predictions")
-
-def display_progress_header() -> None:
-    """
-    Display a stylized header for the variant effect prediction.
-    """
-    print("\n" + "=" * 80)
-    print("🧬  VARIANT EFFECT PREDICTION PIPELINE  🧬")
-    print("=" * 80 + "\n")
-
-def main() -> None:
-    """
-    Main function to run the variant effect prediction pipeline.
-    """
-    # Display header
-    display_progress_header()
-
-    # Start timer for total execution
-    total_start_time = time.time()
-
-    # Parse command line arguments
-    args = parse_arguments()
-
-    # Load and prepare data with user-specified context length
-    clinvar_df = load_and_prepare_data(
-        args.hg38_path, args.clinvar_path, args.context_length
-    )
-
-    dtype = "bfloat16" if args.bf16 else "float32"
-
-    # Load tokenizer (for subsequent probability calculation)
-    tokenizer = AutoTokenizer.from_pretrained(args.model_path, trust_remote_code=True)
-
-    # Compute logits using parallel processing
-    logits = compute_logits_parallel(
-        clinvar_df,
-        args.model_path,
-        dtype,
-        batch_size=args.batch_size
-    )
-
-    # Compute probabilities for reference and alternate alleles
-    p_ref, p_alt = parallel_compute_probabilities(
-        clinvar_df, logits, tokenizer, num_processes=args.num_processes
-    )
-
-    # Add results to DataFrame
-    clinvar_df["p_ref"] = p_ref
-    clinvar_df["p_alt"] = p_alt
-
-    # Calculate scores and prepare for evaluation
-    clinvar_df["label"] = clinvar_df["label"].astype(int)
-    clinvar_df["score"] = np.log(clinvar_df["p_ref"] / (clinvar_df["p_alt"] + 1e-10))
-
-    # Evaluate predictions
-    metrics = evaluate_predictions(
-        clinvar_df["label"].values, clinvar_df["score"].values
-    )
-
-    output_filename = f"{args.model_path.split('/')[-1]}_{dtype}.parquet"
-    output_path = os.path.join(args.output_dir, output_filename)
-    save_results(clinvar_df.drop(columns=["sequence", "hash_index"]), output_path)
-    
-    # Print results
-    print("\n" + "=" * 80)
-    print(f"🏆 EVALUATION RESULTS FOR {args.model_path.split('/')[-1]} ({dtype}) 🏆")
-    print("=" * 80)
-    print(f"🎯 AUROC: {metrics['AUROC']:.4f}")
-    print(f"📈 AUPRC: {metrics['AUPRC']:.4f}")
-    print("=" * 80)
-
-    # Print total execution time
-    total_time = time.time() - total_start_time
-    minutes, seconds = divmod(total_time, 60)
-    print(f"\n⏱️ Total execution time: {int(minutes)}m {seconds:.2f}s")
-    print("✨ Completed successfully! ✨\n")
 
 if __name__ == "__main__":
     main()

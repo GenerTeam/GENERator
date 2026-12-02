@@ -98,17 +98,27 @@ pip install flash-attn --no-build-isolation
 
 #### Variant Effect Prediction
 
-To run the variant effect prediction task on [clinvar](https://huggingface.co/datasets/songlab/clinvar), you can use the
-following command:
+The revised protocol scores a **48-bp readout** for each allele using both
+**left-context forward** and **right-context reverse-complement** inputs, then
+averages the two REF-minus-ALT log-likelihood differences. It supports SNVs,
+insertions, deletions and multi-base substitutions. The default checkpoint is
+`GenerTeam/GENERator-eukaryote-1.2b-base`, with a 49,152-bp prompt and BF16
+inference.
 
 ```shell
-# FP32 (default)
-python src/tasks/downstream/variant_effect_prediction.py
-
-# BF16 for faster inference (recommended if supported)
-python src/tasks/downstream/variant_effect_prediction.py --bf16
+python src/tasks/downstream/variant_effect_prediction.py \
+  --input /path/to/variants.csv \
+  --fasta /path/to/GRCh38.fa --assembly GRCh38 \
+  --output-dir ./vep_results
 ```
-Note: BF16 provides faster inference with minimal accuracy impact on supported hardware.
+
+`--prompt-bp` and `--readout-bp` specify **DNA bases**, not tokens. The script
+automatically adapts the available context to chromosome boundaries and 6-mer
+tokenization, and records the actual lengths used. The default
+`--readout-bp 48` implements the paper's protocol. See the
+[VEP guide](docs/variant_effect_prediction.md) for input formats, alternative
+readout widths, CPU and preparation-only runs, precision and score interpretation. The paper's source data and reproduction workflows
+are available in the [Source Data and Reproduction dataset](https://huggingface.co/datasets/GenerTeam/GENERator_Source_Data_and_Reproduction).
 
 #### Sequence Recovery
 
